@@ -1,0 +1,58 @@
+import type { OfficeRequest } from '../types';
+
+export const mockRequests: OfficeRequest[] = [
+  {
+    id: 'req-1',
+    reference: 'REQ-2026-112',
+    type: 'Purchase',
+    title: 'Replace 2x HP 89A LaserJet Toners',
+    description: 'Urgent replacement for Executive Office and Admin printers.',
+    amountNaira: 185000,
+    requesterId: 'usr-3',
+    requesterName: 'Tunde Adeyemi',
+    createdAt: '2026-12-15',
+    dueDate: '2026-12-17',
+    isOverdue: true,
+    status: 'Pending Admin/Finance',
+    approvalChain: [
+      { role: 'Line Manager', approverName: 'Chidi Nwosu', status: 'Approved', actedAt: '2026-12-15T14:00' },
+      { role: 'Admin/Finance', approverName: 'Amina Bello', status: 'Pending' },
+    ],
+  },
+  {
+    id: 'req-2',
+    reference: 'REQ-2026-115',
+    type: 'Maintenance',
+    title: 'Service 100kVA Perkins Generator',
+    description: 'Scheduled 250-hour preventive maintenance and oil filter change.',
+    amountNaira: 240000,
+    requesterId: 'usr-3',
+    requesterName: 'Tunde Adeyemi',
+    createdAt: '2026-12-18',
+    dueDate: '2026-12-22',
+    isOverdue: false,
+    status: 'Pending Line Manager',
+    approvalChain: [
+      { role: 'Line Manager', approverName: 'Sadiq Abdullahi', status: 'Pending' },
+      { role: 'Admin/Finance', approverName: 'Amina Bello', status: 'Pending' },
+    ],
+  },
+  {
+    id: 'req-3',
+    reference: 'REQ-2026-109',
+    type: 'Travel',
+    title: 'Lagos Flight & Hotel for Aurum Coach',
+    description: 'Return flight Abuja–Lagos for junior tennis clinic.',
+    amountNaira: 320000,
+    requesterId: 'usr-5',
+    requesterName: 'Ngozi Okafor',
+    createdAt: '2026-12-10',
+    dueDate: '2026-12-14',
+    isOverdue: false,
+    status: 'Approved',
+    approvalChain: [
+      { role: 'Line Manager', approverName: 'Amina Bello', status: 'Approved', actedAt: '2026-12-11T09:30' },
+      { role: 'Admin/Finance', approverName: 'Tunde Adeyemi', status: 'Approved', actedAt: '2026-12-11T15:45' },
+    ],
+  },
+];

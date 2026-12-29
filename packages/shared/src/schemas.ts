@@ -17,13 +17,39 @@ export const userUnitSchema = z.enum(['CPP', 'Aurum Tennis Foundation', 'Shared 
 // Auth
 export const loginSchema = z
   .object({
-    role: roleSchema.optional(),
     email: z.string().email().optional(),
+    password: z.string().min(6).optional(),
+    role: roleSchema.optional(),
     userId: z.string().min(1).optional(),
   })
-  .refine((data) => Boolean(data.role || data.email || data.userId), {
-    message: 'Provide role, email, or userId to sign in',
+  .refine((data) => Boolean((data.email && data.password) || data.role || data.userId), {
+    message: 'Provide email & password (or role/userId in demo mode) to sign in',
   });
+
+export const refreshTokenSchema = z.object({
+  refreshToken: z.string().min(10),
+});
+
+export const changePasswordSchema = z.object({
+  currentPassword: z.string().min(6),
+  newPassword: z.string().min(8),
+});
+
+export const forgotPasswordSchema = z.object({
+  email: z.string().email(),
+});
+
+export const resetPasswordSchema = z.object({
+  token: z.string().min(10),
+  newPassword: z.string().min(8),
+});
+
+export const inboundReplyWebhookSchema = z.object({
+  from: z.string().min(3),
+  to: z.string().min(3),
+  subject: z.string().optional(),
+  text: z.string().min(1),
+});
 
 // Users
 export const createUserSchema = z.object({

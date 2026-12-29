@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import type { NotificationChannel, NotificationItem } from '@cppoms/shared';
 import { query } from '../db/database.js';
 
-export function generateId(prefix: string): string {
-  return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+export function generateId(_prefix?: string): string {
+  return crypto.randomUUID();
 }
 
 export function generateReference(prefix: 'TRP' | 'REQ'): string {

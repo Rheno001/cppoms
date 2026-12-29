@@ -17,6 +17,7 @@
     "build:api": "npm run build:shared && npm run build --workspace=@cppoms/api",
     "start:api": "npm run start --workspace=@cppoms/api",
     "migrate:api": "npm run migrate --workspace=@cppoms/api",
+    "test:api": "npm run test --workspace=@cppoms/api",
     "typecheck:api": "npm run typecheck --workspace=@cppoms/shared && npm run typecheck --workspace=@cppoms/api"
   },
   "dependencies": {

@@ -1,10 +1,17 @@
 import { Router } from 'express';
 import { applyLeaveSchema, approvalDecisionSchema, LEAVE_TYPES } from '@cppoms/shared';
 import type { ApprovalStep, LeaveBalance, LeaveRequest, LeaveStatus, LeaveType } from '@cppoms/shared';
-import { query, withTransaction } from '../../db/database.js';
+import { query } from '../../db/database.js';
 import { validateBody } from '../../middleware/validate.js';
-import { HttpError } from '../../middleware/errorHandler.js';
-import { calculateWorkingDays, createNotification, generateId } from '../../utils/helpers.js';
+import { calculateWorkingDays, generateId } from '../../utils/helpers.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import {
+  buildEmailConfirmUrl,
+  findUserById,
+  findUsersByRoles,
+  notifyUserWithEmail,
+} from '../../services/notifications/dispatcher.js';
+import { executeLeaveDecision } from '../../services/notifications/actions.js';
 
 export const leaveRouter = Router();
 
@@ -90,11 +97,12 @@ leaveRouter.get('/balances', async (req, res) => {
 });
 
 leaveRouter.get('/requests', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
   const userId = req.query.userId as string | undefined;
   const status = req.query.status as string | undefined;
 
-  let sql = 'SELECT * FROM leave_requests';
-  const params: string[] = [];
+  let whereClause = '';
+  const params: unknown[] = [];
   const clauses: string[] = [];
   if (userId) {
     params.push(userId);
@@ -105,12 +113,22 @@ leaveRouter.get('/requests', async (req, res) => {
     clauses.push(`status = $${params.length}`);
   }
   if (clauses.length > 0) {
-    sql += ` WHERE ${clauses.join(' AND ')}`;
+    whereClause = ` WHERE ${clauses.join(' AND ')}`;
   }
-  sql += ' ORDER BY start_date DESC';
 
-  const result = await query<LeaveRequestRow>(sql, params);
-  res.json({ items: result.rows.map(mapLeaveRequest) });
+  const countSql = `SELECT COUNT(*) AS count FROM leave_requests${whereClause}`;
+  const dataSql = `SELECT * FROM leave_requests${whereClause} ORDER BY start_date DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>(countSql, params),
+    query<LeaveRequestRow>(dataSql, [...params, limit, offset]),
+  ]);
+
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapLeaveRequest),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 leaveRouter.post('/requests', validateBody(applyLeaveSchema), async (req, res) => {
@@ -126,17 +144,23 @@ leaveRouter.post('/requests', validateBody(applyLeaveSchema), async (req, res) =
 
   const [managerRes, hrRes] = await Promise.all([
     req.currentUser.lineManagerId
-      ? query<{ name: string }>('SELECT name FROM users WHERE id = $1', [
-          req.currentUser.lineManagerId,
-        ])
-      : query<{ name: string }>("SELECT name FROM users WHERE role = 'Line Manager' LIMIT 1"),
-    query<{ name: string }>("SELECT name FROM users WHERE role = 'HR' LIMIT 1"),
+      ? query<{ id: string; name: string; email: string }>(
+          'SELECT id, name, email FROM users WHERE id = $1',
+          [req.currentUser.lineManagerId]
+        )
+      : query<{ id: string; name: string; email: string }>(
+          "SELECT id, name, email FROM users WHERE role = 'Line Manager' LIMIT 1"
+        ),
+    query<{ id: string; name: string; email: string }>(
+      "SELECT id, name, email FROM users WHERE role = 'HR' LIMIT 1"
+    ),
   ]);
 
+  const manager = managerRes.rows[0];
   const approvals: ApprovalStep[] = [
     {
       role: 'Line Manager',
-      approverName: managerRes.rows[0]?.name ?? 'Sadiq Abdullahi',
+      approverName: manager?.name ?? 'Sadiq Abdullahi',
       status: 'Pending',
     },
     {
@@ -163,12 +187,70 @@ leaveRouter.post('/requests', validateBody(applyLeaveSchema), async (req, res) =
     ]
   );
 
-  await createNotification({
-    title: `Leave Application: ${req.currentUser.name}`,
-    message: `${input.type} (${workingDays} working days) from ${input.startDate} to ${input.endDate}.`,
-    channel: 'Email',
-    link: '/leave/approvals',
-  });
+  if (manager) {
+    await notifyUserWithEmail({
+      userId: manager.id,
+      email: manager.email,
+      name: manager.name,
+      badge: 'Leave Approval',
+      subject: `Leave Application: ${req.currentUser.name} (${input.type})`,
+      title: `${req.currentUser.name} applied for ${input.type}`,
+      intro: `Please review and approve or reject this leave request (${workingDays} working days).`,
+      dashboardLink: '/leave/approvals',
+      details: [
+        { label: 'Employee', value: req.currentUser.name },
+        { label: 'Leave Type', value: input.type },
+        { label: 'Dates', value: `${input.startDate} → ${input.endDate}` },
+        { label: 'Working Days', value: String(workingDays) },
+        { label: 'Reason', value: input.reason },
+      ],
+      buttons: [
+        {
+          label: 'Approve Leave',
+          url: buildEmailConfirmUrl({
+            action: 'leave_decision',
+            entityId: id,
+            actorUserId: manager.id,
+            decision: 'Approved',
+          }),
+        },
+        {
+          label: 'Reject Leave',
+          variant: 'secondary',
+          url: buildEmailConfirmUrl({
+            action: 'leave_decision',
+            entityId: id,
+            actorUserId: manager.id,
+            decision: 'Rejected',
+          }),
+        },
+      ],
+      template: 'leave-applied',
+      entityType: 'leave_request',
+      entityId: id,
+      enableReplyConfirmation: true,
+    });
+  } else {
+    const admins = await findUsersByRoles(['HR']);
+    for (const hr of admins) {
+      const target = await findUserById(hr.id);
+      if (target) {
+        await notifyUserWithEmail({
+          userId: target.id,
+          email: target.email,
+          name: target.name,
+          badge: 'Leave Approval',
+          subject: `Leave Application: ${req.currentUser.name}`,
+          title: `${req.currentUser.name} applied for ${input.type}`,
+          intro: `${input.startDate} → ${input.endDate} (${workingDays} working days).`,
+          dashboardLink: '/leave/approvals',
+          template: 'leave-applied',
+          entityType: 'leave_request',
+          entityId: id,
+        });
+      }
+    }
+  }
 
   const created = await query<LeaveRequestRow>('SELECT * FROM leave_requests WHERE id = $1', [id]);
   res.status(201).json({ item: mapLeaveRequest(created.rows[0]) });
@@ -176,71 +258,20 @@ leaveRouter.post('/requests', validateBody(applyLeaveSchema), async (req, res) =
 
 leaveRouter.post('/requests/:id/decision', validateBody(approvalDecisionSchema), async (req, res) => {
   const id = String(req.params.id);
-  const existing = await query<LeaveRequestRow>('SELECT * FROM leave_requests WHERE id = $1', [id]);
-  const row = existing.rows[0];
-  if (!row) throw new HttpError(404, 'Leave request not found');
-
-  if (row.status === 'Approved' || row.status === 'Rejected') {
-    throw new HttpError(400, `Leave request is already ${row.status}`);
-  }
-
   const { decision, comment } = req.body as {
     decision: 'Approved' | 'Rejected';
     comment?: string;
   };
-  const approvals = JSON.parse(row.approvals_json) as ApprovalStep[];
-  const now = new Date().toISOString().slice(0, 16);
 
-  let nextStatus: LeaveStatus = row.status;
-  let nextApprovals: ApprovalStep[];
-
-  if (decision === 'Rejected') {
-    nextStatus = 'Rejected';
-    nextApprovals = approvals.map((a) =>
-      a.status === 'Pending'
-        ? { ...a, approverName: req.currentUser.name, status: 'Rejected', comment, actedAt: now }
-        : a
-    );
-  } else {
-    nextStatus = row.status === 'Pending Line Manager' ? 'Pending HR' : 'Approved';
-    const targetIdx = row.status === 'Pending Line Manager' ? 0 : 1;
-    nextApprovals = approvals.map((a, idx) =>
-      idx === targetIdx
-        ? { ...a, approverName: req.currentUser.name, status: 'Approved', comment, actedAt: now }
-        : a
-    );
-  }
-
-  if (nextStatus === 'Approved') {
-    await ensureUserBalances(row.user_id);
-  }
-
-  await withTransaction(async (client) => {
-    await client.query(
-      'UPDATE leave_requests SET status = $1, approvals_json = $2 WHERE id = $3',
-      [nextStatus, JSON.stringify(nextApprovals), row.id]
-    );
-
-    if (nextStatus === 'Approved') {
-      await client.query(
-        `UPDATE leave_balances
-         SET used = used + $1, remaining = GREATEST(0, remaining - $1)
-         WHERE user_id = $2 AND leave_type = $3`,
-        [row.working_days, row.user_id, row.type]
-      );
-    }
+  await executeLeaveDecision({
+    leaveRequestId: id,
+    decision,
+    comment,
+    actorName: req.currentUser.name,
+    actorUserId: req.currentUser.id,
   });
 
-  await createNotification({
-    title: `Leave ${nextStatus}: ${row.user_name}`,
-    message: `${row.type} (${row.start_date} → ${row.end_date}) is now ${nextStatus}.`,
-    channel: 'Email',
-    link: '/leave/my-leave',
-  });
-
-  const updated = await query<LeaveRequestRow>('SELECT * FROM leave_requests WHERE id = $1', [
-    row.id,
-  ]);
+  const updated = await query<LeaveRequestRow>('SELECT * FROM leave_requests WHERE id = $1', [id]);
   res.json({ item: mapLeaveRequest(updated.rows[0]) });
 });
 

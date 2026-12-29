@@ -17,7 +17,14 @@ import type {
 import { query, withTransaction } from '../../db/database.js';
 import { validateBody } from '../../middleware/validate.js';
 import { HttpError } from '../../middleware/errorHandler.js';
-import { createNotification, generateId, generateMeterToken } from '../../utils/helpers.js';
+import { generateId, generateMeterToken } from '../../utils/helpers.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import { logAction } from '../../middleware/responseHandler.js';
+import {
+  findUsersByRoles,
+  getFrontendUrl,
+  notifyUserWithEmail,
+} from '../../services/notifications/dispatcher.js';
 
 export const inventoryRouter = Router();
 
@@ -131,14 +138,31 @@ async function hydrateMeter(row: MeterRow): Promise<ElectricityMeter> {
 
 // Inventory Items
 inventoryRouter.get('/inventory/items', async (req, res) => {
-  const unit = req.query.businessUnit;
-  const result = unit
-    ? await query<ItemRow>(
-        'SELECT * FROM inventory_items WHERE business_unit = $1 ORDER BY name ASC',
-        [String(unit)]
-      )
-    : await query<ItemRow>('SELECT * FROM inventory_items ORDER BY name ASC');
-  res.json({ items: result.rows.map(mapItem) });
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const unit = req.query.businessUnit ? String(req.query.businessUnit) : undefined;
+  const [countRes, result] = unit
+    ? await Promise.all([
+        query<{ count: string }>(
+          'SELECT COUNT(*) AS count FROM inventory_items WHERE business_unit = $1',
+          [unit]
+        ),
+        query<ItemRow>(
+          'SELECT * FROM inventory_items WHERE business_unit = $1 ORDER BY name ASC LIMIT $2 OFFSET $3',
+          [unit, limit, offset]
+        ),
+      ])
+    : await Promise.all([
+        query<{ count: string }>('SELECT COUNT(*) AS count FROM inventory_items'),
+        query<ItemRow>('SELECT * FROM inventory_items ORDER BY name ASC LIMIT $1 OFFSET $2', [
+          limit,
+          offset,
+        ]),
+      ]);
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapItem),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 inventoryRouter.get('/inventory/items/:id', async (req, res) => {
@@ -211,11 +235,22 @@ inventoryRouter.patch('/inventory/items/:id', validateBody(updateInventoryItemSc
 });
 
 inventoryRouter.get('/inventory/items/:id/movements', async (req, res) => {
-  const movements = await query<MovementRow>(
-    'SELECT * FROM stock_movements WHERE item_id = $1 ORDER BY date DESC',
-    [String(req.params.id)]
-  );
-  res.json({ items: movements.rows.map(mapMovement) });
+  const itemId = String(req.params.id);
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, movements] = await Promise.all([
+    query<{ count: string }>('SELECT COUNT(*) AS count FROM stock_movements WHERE item_id = $1', [
+      itemId,
+    ]),
+    query<MovementRow>(
+      'SELECT * FROM stock_movements WHERE item_id = $1 ORDER BY date DESC LIMIT $2 OFFSET $3',
+      [itemId, limit, offset]
+    ),
+  ]);
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: movements.rows.map(mapMovement),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 inventoryRouter.post(
@@ -258,12 +293,33 @@ inventoryRouter.post(
     });
 
     if (nextQty <= row.reorder_level) {
-      await createNotification({
-        title: nextQty === 0 ? `Out of Stock Alert: ${row.name}` : `Low Stock Alert: ${row.name}`,
-        message: `${row.business_unit} ${row.category} stock is at ${nextQty} ${row.unit} (reorder level: ${row.reorder_level}).`,
-        channel: 'Email',
-        link: `/inventory/items/${row.id}`,
-      });
+      const recipients = await findUsersByRoles(['Admin/Facilities', 'Unit Manager']);
+      for (const user of recipients) {
+        await notifyUserWithEmail({
+          userId: user.id,
+          email: user.email,
+          name: user.name,
+          badge: nextQty === 0 ? 'Out of Stock' : 'Low Stock',
+          subject:
+            nextQty === 0 ? `Out of Stock Alert: ${row.name}` : `Low Stock Alert: ${row.name}`,
+          title: `${row.name} requires restocking`,
+          intro: `${req.currentUser.name} recorded a ${type} of ${quantity} ${row.unit}. Remaining stock is ${nextQty} ${row.unit}.`,
+          dashboardLink: `/inventory/items/${row.id}`,
+          details: [
+            { label: 'Item', value: row.name },
+            { label: 'SKU', value: row.sku },
+            { label: 'Business Unit', value: row.business_unit },
+            { label: 'Remaining', value: `${nextQty} ${row.unit}` },
+            { label: 'Reorder Level', value: `${row.reorder_level} ${row.unit}` },
+          ],
+          buttons: [
+            { label: 'View Inventory Item', url: `${getFrontendUrl()}/inventory/items/${row.id}` },
+          ],
+          template: 'inventory-low-stock',
+          entityType: 'inventory_item',
+          entityId: row.id,
+        });
+      }
     }
 
     const [updatedItemRes, createdMovementRes] = await Promise.all([
@@ -271,6 +327,11 @@ inventoryRouter.post(
       query<MovementRow>('SELECT * FROM stock_movements WHERE id = $1', [movementId]),
     ]);
 
+    logAction(req.currentUser.name, `Recorded stock ${type} for ${row.name}`, {
+      itemId: row.id,
+      quantity,
+      nextQty,
+    });
     res.status(201).json({
       item: mapItem(updatedItemRes.rows[0]),
       movement: mapMovement(createdMovementRes.rows[0]),
@@ -279,10 +340,21 @@ inventoryRouter.post(
 );
 
 // Electricity Meters
-inventoryRouter.get('/meters', async (_req, res) => {
-  const result = await query<MeterRow>('SELECT * FROM electricity_meters ORDER BY name ASC');
+inventoryRouter.get('/meters', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>('SELECT COUNT(*) AS count FROM electricity_meters'),
+    query<MeterRow>('SELECT * FROM electricity_meters ORDER BY name ASC LIMIT $1 OFFSET $2', [
+      limit,
+      offset,
+    ]),
+  ]);
+  const total = Number(countRes.rows[0].count);
   const items = await Promise.all(result.rows.map(hydrateMeter));
-  res.json({ items });
+  res.json({
+    items,
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 inventoryRouter.get('/meters/consumption', (_req, res) => {
@@ -320,6 +392,32 @@ inventoryRouter.post('/meters/:id/readings', validateBody(createMeterReadingSche
   });
 
   const updated = await query<MeterRow>('SELECT * FROM electricity_meters WHERE id = $1', [row.id]);
+
+  if (units < 150) {
+    const recipients = await findUsersByRoles(['Admin/Facilities', 'Unit Manager']);
+    for (const user of recipients) {
+      await notifyUserWithEmail({
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        badge: 'Low Meter Balance',
+        subject: `Electricity Meter Low: ${row.name}`,
+        title: `${row.name} is running low (${units} kWh)`,
+        intro: `${req.currentUser.name} recorded a meter reading of ${units} kWh. Please schedule a top-up.`,
+        dashboardLink: '/inventory/meters',
+        details: [
+          { label: 'Meter', value: row.name },
+          { label: 'Meter Number', value: row.meter_number },
+          { label: 'Units Remaining', value: `${units} kWh` },
+        ],
+        buttons: [{ label: 'Open Meters', url: `${getFrontendUrl()}/inventory/meters` }],
+        template: 'meter-low-alert',
+        entityType: 'electricity_meter',
+        entityId: row.id,
+      });
+    }
+  }
+
   res.status(201).json({ item: await hydrateMeter(updated.rows[0]) });
 });
 
@@ -355,5 +453,31 @@ inventoryRouter.post('/meters/:id/topups', validateBody(createMeterTopUpSchema),
   });
 
   const updated = await query<MeterRow>('SELECT * FROM electricity_meters WHERE id = $1', [row.id]);
+
+  const recipients = await findUsersByRoles(['Admin/Facilities', 'Unit Manager']);
+  for (const user of recipients) {
+    await notifyUserWithEmail({
+      userId: user.id,
+      email: user.email,
+      name: user.name,
+      badge: 'Meter Top-Up',
+      subject: `Meter Top-Up Recorded: ${row.name}`,
+      title: `Top-up of ₦${amountNaira.toLocaleString()} added to ${row.name}`,
+      intro: `${req.currentUser.name} recorded a meter top-up of ${unitsAdded} kWh.`,
+      dashboardLink: '/inventory/meters',
+      details: [
+        { label: 'Meter', value: row.name },
+        { label: 'Amount', value: `₦${amountNaira.toLocaleString()}` },
+        { label: 'Units Added', value: `${unitsAdded} kWh` },
+        { label: 'Token', value: generatedToken },
+        { label: 'New Balance', value: `${nextUnits} kWh` },
+      ],
+      buttons: [{ label: 'View Meters', url: `${getFrontendUrl()}/inventory/meters` }],
+      template: 'meter-topup-receipt',
+      entityType: 'electricity_meter',
+      entityId: row.id,
+    });
+  }
+
   res.status(201).json({ item: await hydrateMeter(updated.rows[0]) });
 });

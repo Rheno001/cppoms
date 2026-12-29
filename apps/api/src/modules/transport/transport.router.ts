@@ -12,7 +12,17 @@ import type { ActivityEntry, Driver, LegStatus, Trip, TripLeg, TripStatus, Vehic
 import { query, withTransaction } from '../../db/database.js';
 import { validateBody } from '../../middleware/validate.js';
 import { HttpError } from '../../middleware/errorHandler.js';
-import { createNotification, generateId, generateReference } from '../../utils/helpers.js';
+import { generateId, generateReference } from '../../utils/helpers.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import { logAction } from '../../middleware/responseHandler.js';
+import {
+  buildEmailConfirmUrl,
+  findUserById,
+  findUsersByRoles,
+  getFrontendUrl,
+  notifyUserWithEmail,
+} from '../../services/notifications/dispatcher.js';
+import { executeTripLegStatusUpdate } from '../../services/notifications/actions.js';
 
 export const transportRouter = Router();
 
@@ -119,9 +129,17 @@ async function hydrateTrips(tripRows: TripRow[]): Promise<Trip[]> {
 }
 
 // Drivers
-transportRouter.get('/drivers', async (_req, res) => {
-  const result = await query<DriverRow>('SELECT * FROM drivers ORDER BY name ASC');
-  res.json({ items: result.rows.map(mapDriver) });
+transportRouter.get('/drivers', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>('SELECT COUNT(*) AS count FROM drivers'),
+    query<DriverRow>('SELECT * FROM drivers ORDER BY name ASC LIMIT $1 OFFSET $2', [limit, offset]),
+  ]);
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapDriver),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 transportRouter.post('/drivers', validateBody(createDriverSchema), async (req, res) => {
@@ -171,9 +189,20 @@ transportRouter.patch('/drivers/:id', validateBody(updateDriverSchema), async (r
 });
 
 // Vehicles
-transportRouter.get('/vehicles', async (_req, res) => {
-  const result = await query<VehicleRow>('SELECT * FROM vehicles ORDER BY plate_number ASC');
-  res.json({ items: result.rows.map(mapVehicle) });
+transportRouter.get('/vehicles', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>('SELECT COUNT(*) AS count FROM vehicles'),
+    query<VehicleRow>('SELECT * FROM vehicles ORDER BY plate_number ASC LIMIT $1 OFFSET $2', [
+      limit,
+      offset,
+    ]),
+  ]);
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapVehicle),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 transportRouter.post('/vehicles', validateBody(createVehicleSchema), async (req, res) => {
@@ -212,9 +241,20 @@ transportRouter.patch('/vehicles/:id', validateBody(updateVehicleSchema), async 
 });
 
 // Trips
-transportRouter.get('/trips', async (_req, res) => {
-  const result = await query<TripRow>('SELECT * FROM trips ORDER BY reference DESC');
-  res.json({ items: await hydrateTrips(result.rows) });
+transportRouter.get('/trips', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>('SELECT COUNT(*) AS count FROM trips'),
+    query<TripRow>('SELECT * FROM trips ORDER BY reference DESC LIMIT $1 OFFSET $2', [
+      limit,
+      offset,
+    ]),
+  ]);
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: await hydrateTrips(result.rows),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 transportRouter.get('/trips/:id', async (req, res) => {
@@ -272,8 +312,8 @@ transportRouter.post('/trips', validateBody(createTripSchema), async (req, res) 
 
   await withTransaction(async (client) => {
     await client.query(
-      `INSERT INTO trips (id, reference, traveller_name, traveller_title, flight_number, purpose, status, activity_log_json)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      `INSERT INTO trips (id, reference, traveller_name, traveller_title, flight_number, purpose, status, activity_log_json, created_by_user_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         id,
         reference,
@@ -283,15 +323,17 @@ transportRouter.post('/trips', validateBody(createTripSchema), async (req, res) 
         input.purpose,
         'Scheduled',
         JSON.stringify(activityLog),
+        req.currentUser.id,
       ]
     );
 
     for (const leg of input.legs) {
+      const legId = generateId('leg');
       await client.query(
         `INSERT INTO trip_legs (id, trip_id, pickup, dropoff, date_time, driver_id, vehicle_id, status)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [
-          generateId('leg'),
+          legId,
           id,
           leg.pickup,
           leg.dropoff,
@@ -304,15 +346,64 @@ transportRouter.post('/trips', validateBody(createTripSchema), async (req, res) 
     }
   });
 
-  await createNotification({
-    title: `New Trip Scheduled: ${reference}`,
-    message: `${input.travellerName} — ${input.purpose}`,
-    channel: 'WhatsApp',
-    link: `/transport/trips/${id}`,
-  });
+  // Notify each assigned driver via email + dashboard with one-click Acknowledge button & reply-to
+  const createdLegs = await query<LegRow>('SELECT * FROM trip_legs WHERE trip_id = $1', [id]);
+  for (const leg of createdLegs.rows) {
+    const drvRes = await query<DriverRow>('SELECT * FROM drivers WHERE id = $1', [leg.driver_id]);
+    const driver = drvRes.rows[0];
+    if (!driver) continue;
+
+    const driverUser = driver.user_id ? await findUserById(driver.user_id) : null;
+    if (driverUser) {
+      await notifyUserWithEmail({
+        userId: driverUser.id,
+        email: driverUser.email,
+        name: driver.name,
+        badge: 'New Trip Assignment',
+        subject: `Trip Assigned: ${reference} (${leg.pickup} → ${leg.dropoff})`,
+        title: `You have been scheduled for trip ${reference}`,
+        intro: `${req.currentUser.name} scheduled a trip for ${input.travellerName}. Please acknowledge or reply to confirm.`,
+        dashboardLink: '/transport/my-assignments',
+        details: [
+          { label: 'Trip Reference', value: reference },
+          { label: 'Traveller', value: `${input.travellerName} (${input.travellerTitle})` },
+          { label: 'Pickup', value: leg.pickup },
+          { label: 'Dropoff', value: leg.dropoff },
+          { label: 'Date & Time', value: leg.date_time },
+          { label: 'Purpose', value: input.purpose },
+        ],
+        buttons: [
+          {
+            label: 'Acknowledge Trip',
+            url: buildEmailConfirmUrl({
+              action: 'trip_leg_confirm',
+              entityId: id,
+              subEntityId: leg.id,
+              actorUserId: driverUser.id,
+              decision: 'Acknowledged',
+            }),
+          },
+          {
+            label: 'Open My Assignments',
+            variant: 'secondary',
+            url: `${getFrontendUrl()}/transport/my-assignments`,
+          },
+        ],
+        template: 'trip-driver-assigned',
+        entityType: 'trip',
+        entityId: id,
+        enableReplyConfirmation: true,
+      });
+    }
+  }
 
   const created = await query<TripRow>('SELECT * FROM trips WHERE id = $1', [id]);
   const [trip] = await hydrateTrips(created.rows);
+  logAction(req.currentUser.name, `Scheduled trip ${reference}`, {
+    tripId: id,
+    legs: input.legs.length,
+    warnings: warnings.length,
+  });
   res.status(201).json({ item: trip, warnings });
 });
 
@@ -337,6 +428,26 @@ transportRouter.patch('/trips/:id/status', validateBody(updateTripStatusSchema),
     row.id,
   ]);
 
+  if (status === 'Cancelled') {
+    const admins = await findUsersByRoles(['Admin/Facilities']);
+    for (const admin of admins) {
+      if (admin.id === req.currentUser.id) continue;
+      await notifyUserWithEmail({
+        userId: admin.id,
+        email: admin.email,
+        name: admin.name,
+        badge: 'Trip Cancelled',
+        subject: `Trip Cancelled: ${row.reference}`,
+        title: `Trip ${row.reference} has been cancelled`,
+        intro: `${req.currentUser.name} cancelled trip ${row.reference} (${row.traveller_name}).`,
+        dashboardLink: `/transport/trips/${row.id}`,
+        template: 'trip-cancelled',
+        entityType: 'trip',
+        entityId: row.id,
+      });
+    }
+  }
+
   const updated = await query<TripRow>('SELECT * FROM trips WHERE id = $1', [row.id]);
   const [trip] = await hydrateTrips(updated.rows);
   res.json({ item: trip });
@@ -348,47 +459,17 @@ transportRouter.patch(
   async (req, res) => {
     const tripId = String(req.params.tripId);
     const legId = String(req.params.legId);
-
-    const tripRes = await query<TripRow>('SELECT * FROM trips WHERE id = $1', [tripId]);
-    const tripRow = tripRes.rows[0];
-    if (!tripRow) throw new HttpError(404, 'Trip not found');
-
-    const legRes = await query<LegRow>(
-      'SELECT * FROM trip_legs WHERE id = $1 AND trip_id = $2',
-      [legId, tripId]
-    );
-    const legRow = legRes.rows[0];
-    if (!legRow) throw new HttpError(404, 'Trip leg not found');
-
     const { status } = req.body as { status: LegStatus };
-    await query('UPDATE trip_legs SET status = $1 WHERE id = $2', [status, legRow.id]);
 
-    const allLegsRes = await query<LegRow>('SELECT * FROM trip_legs WHERE trip_id = $1', [
-      tripRow.id,
-    ]);
-    const allLegs = allLegsRes.rows;
-    let nextTripStatus: TripStatus = tripRow.status;
-    if (allLegs.every((l) => l.status === 'Completed')) {
-      nextTripStatus = 'Completed';
-    } else if (allLegs.some((l) => l.status === 'In Progress' || l.status === 'Acknowledged')) {
-      nextTripStatus = 'In Progress';
-    }
-
-    const log = JSON.parse(tripRow.activity_log_json) as ActivityEntry[];
-    log.push({
-      id: generateId('act'),
-      timestamp: new Date().toISOString().slice(0, 16),
-      actor: req.currentUser.name,
-      action: `Updated leg status to ${status}`,
+    await executeTripLegStatusUpdate({
+      tripId,
+      legId,
+      status,
+      actorName: req.currentUser.name,
+      actorUserId: req.currentUser.id,
     });
 
-    await query('UPDATE trips SET status = $1, activity_log_json = $2 WHERE id = $3', [
-      nextTripStatus,
-      JSON.stringify(log),
-      tripRow.id,
-    ]);
-
-    const updated = await query<TripRow>('SELECT * FROM trips WHERE id = $1', [tripRow.id]);
+    const updated = await query<TripRow>('SELECT * FROM trips WHERE id = $1', [tripId]);
     const [trip] = await hydrateTrips(updated.rows);
     res.json({ item: trip });
   }

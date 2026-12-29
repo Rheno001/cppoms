@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs';
 import type {
   Driver,
   ElectricityMeter,
@@ -567,15 +568,33 @@ const seedNotifications: NotificationItem[] = [
 ];
 
 export async function seedIfEmpty(): Promise<void> {
+  const defaultPasswordHash = await bcrypt.hash('Password123!', 10);
   const countRes = await query<{ count: string }>('SELECT COUNT(*) AS count FROM users');
-  if (Number(countRes.rows[0]?.count ?? 0) > 0) return;
+  if (Number(countRes.rows[0]?.count ?? 0) > 0) {
+    // Backfill password hashes for users created prior to 002_auth_and_email.sql
+    await query("UPDATE users SET password_hash = $1 WHERE password_hash = ''", [
+      defaultPasswordHash,
+    ]);
+    return;
+  }
 
   await withTransaction(async (client) => {
     for (const u of seedUsers) {
       await client.query(
-        `INSERT INTO users (id, name, email, phone, role, department, unit, line_manager_id, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [u.id, u.name, u.email, u.phone, u.role, u.department, u.unit, u.lineManagerId ?? null, u.status]
+        `INSERT INTO users (id, name, email, phone, role, department, unit, line_manager_id, status, password_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          u.id,
+          u.name,
+          u.email,
+          u.phone,
+          u.role,
+          u.department,
+          u.unit,
+          u.lineManagerId ?? null,
+          u.status,
+          defaultPasswordHash,
+        ]
       );
     }
 

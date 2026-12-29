@@ -4,7 +4,14 @@ import type { ApprovalStep, OfficeRequest, RequestStatus, RequestType } from '@c
 import { query } from '../../db/database.js';
 import { validateBody } from '../../middleware/validate.js';
 import { HttpError } from '../../middleware/errorHandler.js';
-import { createNotification, generateId, generateReference } from '../../utils/helpers.js';
+import { generateId, generateReference } from '../../utils/helpers.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
+import {
+  buildEmailConfirmUrl,
+  findUsersByRoles,
+  notifyUserWithEmail,
+} from '../../services/notifications/dispatcher.js';
+import { executeOfficeRequestDecision } from '../../services/notifications/actions.js';
 
 export const requestsRouter = Router();
 
@@ -43,11 +50,12 @@ function mapRequest(row: RequestRow): OfficeRequest {
 }
 
 requestsRouter.get('/', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
   const type = req.query.type as string | undefined;
   const status = req.query.status as string | undefined;
 
-  let sql = 'SELECT * FROM office_requests';
-  const params: string[] = [];
+  let whereClause = '';
+  const params: unknown[] = [];
   const clauses: string[] = [];
   if (type) {
     params.push(type);
@@ -58,12 +66,22 @@ requestsRouter.get('/', async (req, res) => {
     clauses.push(`status = $${params.length}`);
   }
   if (clauses.length > 0) {
-    sql += ` WHERE ${clauses.join(' AND ')}`;
+    whereClause = ` WHERE ${clauses.join(' AND ')}`;
   }
-  sql += ' ORDER BY created_at DESC';
 
-  const result = await query<RequestRow>(sql, params);
-  res.json({ items: result.rows.map(mapRequest) });
+  const countSql = `SELECT COUNT(*) AS count FROM office_requests${whereClause}`;
+  const dataSql = `SELECT * FROM office_requests${whereClause} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+
+  const [countRes, result] = await Promise.all([
+    query<{ count: string }>(countSql, params),
+    query<RequestRow>(dataSql, [...params, limit, offset]),
+  ]);
+
+  const total = Number(countRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapRequest),
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 requestsRouter.get('/:id', async (req, res) => {
@@ -115,12 +133,53 @@ requestsRouter.post('/', validateBody(createOfficeRequestSchema), async (req, re
     ]
   );
 
-  await createNotification({
-    title: `New Office Request: ${reference}`,
-    message: `${input.type} request "${input.title}" submitted by ${req.currentUser.name}.`,
-    channel: 'Email',
-    link: `/requests/${id}`,
-  });
+  const managers = await findUsersByRoles(['Line Manager']);
+  for (const manager of managers) {
+    await notifyUserWithEmail({
+      userId: manager.id,
+      email: manager.email,
+      name: manager.name,
+      badge: 'New Request',
+      subject: `Approval Needed: ${reference} — ${input.title}`,
+      title: `${req.currentUser.name} submitted a ${input.type} request`,
+      intro: input.description,
+      dashboardLink: `/requests/${id}`,
+      details: [
+        { label: 'Reference', value: reference },
+        { label: 'Type', value: input.type },
+        { label: 'Requester', value: req.currentUser.name },
+        ...(input.amountNaira !== undefined
+          ? [{ label: 'Amount', value: `₦${input.amountNaira.toLocaleString()}` }]
+          : []),
+        { label: 'Due Date', value: due },
+      ],
+      buttons: [
+        {
+          label: 'Approve Request',
+          url: buildEmailConfirmUrl({
+            action: 'request_decision',
+            entityId: id,
+            actorUserId: manager.id,
+            decision: 'Approved',
+          }),
+        },
+        {
+          label: 'Reject Request',
+          variant: 'secondary',
+          url: buildEmailConfirmUrl({
+            action: 'request_decision',
+            entityId: id,
+            actorUserId: manager.id,
+            decision: 'Rejected',
+          }),
+        },
+      ],
+      template: 'office-request-created',
+      entityType: 'office_request',
+      entityId: id,
+      enableReplyConfirmation: true,
+    });
+  }
 
   const created = await query<RequestRow>('SELECT * FROM office_requests WHERE id = $1', [id]);
   res.status(201).json({ item: mapRequest(created.rows[0]) });
@@ -128,53 +187,18 @@ requestsRouter.post('/', validateBody(createOfficeRequestSchema), async (req, re
 
 requestsRouter.post('/:id/decision', validateBody(approvalDecisionSchema), async (req, res) => {
   const id = String(req.params.id);
-  const existing = await query<RequestRow>('SELECT * FROM office_requests WHERE id = $1', [id]);
-  const row = existing.rows[0];
-  if (!row) throw new HttpError(404, 'Office request not found');
-
-  if (row.status === 'Approved' || row.status === 'Rejected') {
-    throw new HttpError(400, `Request is already ${row.status}`);
-  }
-
   const { decision, comment } = req.body as {
     decision: 'Approved' | 'Rejected';
     comment?: string;
   };
-  const chain = JSON.parse(row.approval_chain_json) as ApprovalStep[];
-  const now = new Date().toISOString().slice(0, 16);
 
-  let nextStatus: RequestStatus = row.status;
-  let nextChain: ApprovalStep[];
-
-  if (decision === 'Rejected') {
-    nextStatus = 'Rejected';
-    nextChain = chain.map((step) =>
-      step.status === 'Pending'
-        ? { ...step, approverName: req.currentUser.name, status: 'Rejected', comment, actedAt: now }
-        : step
-    );
-  } else {
-    nextStatus = row.status === 'Pending Line Manager' ? 'Pending Admin/Finance' : 'Approved';
-    const targetIdx = row.status === 'Pending Line Manager' ? 0 : 1;
-    nextChain = chain.map((step, idx) =>
-      idx === targetIdx
-        ? { ...step, approverName: req.currentUser.name, status: 'Approved', comment, actedAt: now }
-        : step
-    );
-  }
-
-  await query(
-    'UPDATE office_requests SET status = $1, approval_chain_json = $2 WHERE id = $3',
-    [nextStatus, JSON.stringify(nextChain), row.id]
-  );
-
-  await createNotification({
-    title: `Request ${row.reference} ${nextStatus}`,
-    message: `"${row.title}" updated by ${req.currentUser.name}.`,
-    channel: 'Email',
-    link: `/requests/${row.id}`,
+  await executeOfficeRequestDecision({
+    requestId: id,
+    decision,
+    comment,
+    actorName: req.currentUser.name,
   });
 
-  const updated = await query<RequestRow>('SELECT * FROM office_requests WHERE id = $1', [row.id]);
+  const updated = await query<RequestRow>('SELECT * FROM office_requests WHERE id = $1', [id]);
   res.json({ item: mapRequest(updated.rows[0]) });
 });

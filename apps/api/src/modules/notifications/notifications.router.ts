@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { NotificationChannel, NotificationItem } from '@cppoms/shared';
 import { query } from '../../db/database.js';
 import { HttpError } from '../../middleware/errorHandler.js';
+import { buildPaginationMeta, parsePagination } from '../../utils/pagination.js';
 
 export const notificationsRouter = Router();
 
@@ -13,6 +14,7 @@ interface NotificationRow {
   created_at: string;
   read: boolean;
   link: string | null;
+  user_id: string | null;
 }
 
 function mapNotification(row: NotificationRow): NotificationItem {
@@ -27,13 +29,29 @@ function mapNotification(row: NotificationRow): NotificationItem {
   };
 }
 
-notificationsRouter.get('/', async (_req, res) => {
-  const result = await query<NotificationRow>(
-    'SELECT * FROM notifications ORDER BY created_at DESC'
-  );
-  const items = result.rows.map(mapNotification);
-  const unreadCount = items.filter((n) => !n.read).length;
-  res.json({ items, unreadCount });
+notificationsRouter.get('/', async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query as Record<string, unknown>);
+  const [countRes, unreadRes, result] = await Promise.all([
+    query<{ count: string }>(
+      'SELECT COUNT(*) AS count FROM notifications WHERE user_id IS NULL OR user_id = $1',
+      [req.currentUser.id]
+    ),
+    query<{ count: string }>(
+      'SELECT COUNT(*) AS count FROM notifications WHERE (user_id IS NULL OR user_id = $1) AND read = FALSE',
+      [req.currentUser.id]
+    ),
+    query<NotificationRow>(
+      'SELECT * FROM notifications WHERE user_id IS NULL OR user_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3',
+      [req.currentUser.id, limit, offset]
+    ),
+  ]);
+  const total = Number(countRes.rows[0].count);
+  const unreadCount = Number(unreadRes.rows[0].count);
+  res.json({
+    items: result.rows.map(mapNotification),
+    unreadCount,
+    pagination: buildPaginationMeta(total, page, limit),
+  });
 });
 
 notificationsRouter.patch('/:id/read', async (req, res) => {
@@ -49,7 +67,9 @@ notificationsRouter.patch('/:id/read', async (req, res) => {
   res.json({ item: mapNotification(updated.rows[0]) });
 });
 
-notificationsRouter.post('/read-all', async (_req, res) => {
-  await query('UPDATE notifications SET read = TRUE');
+notificationsRouter.post('/read-all', async (req, res) => {
+  await query('UPDATE notifications SET read = TRUE WHERE user_id IS NULL OR user_id = $1', [
+    req.currentUser.id,
+  ]);
   res.json({ ok: true });
 });

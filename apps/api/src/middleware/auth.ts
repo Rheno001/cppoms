@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { Role, User } from '@cppoms/shared';
 import { query } from '../db/database.js';
+import { verifyAccessToken } from '../utils/jwt.js';
 
 declare global {
   namespace Express {
@@ -20,6 +21,7 @@ export interface UserRow {
   unit: User['unit'];
   line_manager_id: string | null;
   status: User['status'];
+  password_hash?: string;
 }
 
 export function mapUserRow(row: UserRow): User {
@@ -36,48 +38,57 @@ export function mapUserRow(row: UserRow): User {
   };
 }
 
-export async function attachCurrentUser(
+export async function authenticateJwt(
   req: Request,
-  _res: Response,
+  res: Response,
   next: NextFunction
 ): Promise<void> {
-  const userIdHeader = req.header('x-user-id');
-  const roleHeader = req.header('x-demo-role');
   const authHeader = req.header('authorization');
-  const bearerId = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
 
-  let row: UserRow | undefined;
-
-  const targetUserId = userIdHeader || bearerId;
-  if (targetUserId) {
-    const res = await query<UserRow>('SELECT * FROM users WHERE id = $1', [targetUserId]);
-    row = res.rows[0];
+  if (bearerToken) {
+    try {
+      const payload = verifyAccessToken(bearerToken);
+      const userRes = await query<UserRow>('SELECT * FROM users WHERE id = $1', [payload.sub]);
+      const row = userRes.rows[0];
+      if (!row || row.status !== 'Active') {
+        res.status(401).json({ error: 'Unauthorized', message: 'User account is inactive or missing' });
+        return;
+      }
+      req.currentUser = mapUserRow(row);
+      next();
+      return;
+    } catch {
+      res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired access token' });
+      return;
+    }
   }
 
-  if (!row && roleHeader) {
-    const res = await query<UserRow>('SELECT * FROM users WHERE role = $1 LIMIT 1', [roleHeader]);
-    row = res.rows[0];
+  // Optional demo header fallback ONLY when ALLOW_DEMO_LOGIN=true
+  if (process.env.ALLOW_DEMO_LOGIN === 'true') {
+    const userIdHeader = req.header('x-user-id');
+    const roleHeader = req.header('x-demo-role');
+    let row: UserRow | undefined;
+
+    if (userIdHeader) {
+      const r = await query<UserRow>('SELECT * FROM users WHERE id = $1', [userIdHeader]);
+      row = r.rows[0];
+    } else if (roleHeader) {
+      const r = await query<UserRow>('SELECT * FROM users WHERE role = $1 LIMIT 1', [roleHeader]);
+      row = r.rows[0];
+    }
+
+    if (row && row.status === 'Active') {
+      req.currentUser = mapUserRow(row);
+      next();
+      return;
+    }
   }
 
-  if (!row) {
-    const adminRes = await query<UserRow>(
-      "SELECT * FROM users WHERE role = 'Admin/Facilities' LIMIT 1"
-    );
-    row = adminRes.rows[0];
-  }
-
-  if (!row) {
-    const anyRes = await query<UserRow>('SELECT * FROM users LIMIT 1');
-    row = anyRes.rows[0];
-  }
-
-  if (!row) {
-    next(new Error('No users available in database'));
-    return;
-  }
-
-  req.currentUser = mapUserRow(row);
-  next();
+  res.status(401).json({
+    error: 'Unauthorized',
+    message: 'Missing or invalid Authorization Bearer token',
+  });
 }
 
 export function requireRoles(...roles: Role[]) {

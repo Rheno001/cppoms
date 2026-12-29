@@ -22,3 +22,12 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+/apps/distocs
+
+# Environment & local data
+.env
+.env.*
+!.env.example
+apps/api/data/
+/docs

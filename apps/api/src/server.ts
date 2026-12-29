@@ -1,7 +1,16 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { runMigrations } from './db/migrate.js';
 import { seedIfEmpty } from './db/seed.js';
 import { closePool } from './db/database.js';
 import { createApp } from './app.js';
+
+for (const envPath of [path.resolve(process.cwd(), '.env'), path.resolve(process.cwd(), 'apps/api/.env')]) {
+  if (fs.existsSync(envPath)) {
+    process.loadEnvFile(envPath);
+    break;
+  }
+}
 
 const PORT = Number(process.env.PORT ?? 4000);
 

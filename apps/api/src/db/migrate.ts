@@ -48,6 +48,15 @@ export async function runMigrations(): Promise<string[]> {
 // Allow running standalone via `npm run migrate:api`
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 if (isMain) {
+  for (const envPath of [
+    path.resolve(process.cwd(), '.env'),
+    path.resolve(process.cwd(), 'apps/api/.env'),
+  ]) {
+    if (fs.existsSync(envPath)) {
+      process.loadEnvFile(envPath);
+      break;
+    }
+  }
   runMigrations()
     .then(async (applied) => {
       if (applied.length === 0) {

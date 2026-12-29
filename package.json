@@ -3,11 +3,21 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "workspaces": [
+    "apps/api",
+    "packages/shared"
+  ],
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "dev:api": "npm run dev --workspace=@cppoms/api",
+    "build:shared": "npm run build --workspace=@cppoms/shared",
+    "build:api": "npm run build:shared && npm run build --workspace=@cppoms/api",
+    "start:api": "npm run start --workspace=@cppoms/api",
+    "migrate:api": "npm run migrate --workspace=@cppoms/api",
+    "typecheck:api": "npm run typecheck --workspace=@cppoms/shared && npm run typecheck --workspace=@cppoms/api"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.22",
